@@ -141,6 +141,40 @@ Common options:
 - `--all`: keep walking through external outputs too. Expect large graphs.
 - `--no-graph`: text trees only.
 
+## Follow a spent coin forward
+
+    python3 labeltrail.py forward ADDRESS --since 2026-01-01 --until 2026-01-31
+    xdg-open forward.html
+
+Use your existing Electrum settings or pass `-s` and TLS options. To use
+an instance of Mempool instead, pass `--mempool https://node.example/api`.
+Use its final URL: redirects are refused, environment and system proxy
+settings are ignored, and there is no public fallback.
+Use HTTPS: HTTP exposes the queried addresses in transit. An explicit
+Mempool URL overrides Electrum environment variables. Only confirmed
+transactions are considered. No labels needed; pass `-l` to annotate
+matches. Choose a new `-o` path for each run. Keep the HTML private.
+
+Every receipt to the address is a starting point, including spent coins.
+The walk matches exact input outpoints and follows **all** outputs, even
+outside your wallets. The optional dates use UTC block timestamps, not
+wallet time. Earlier hops remain visible. To limit work, the walk excludes
+receipts dated after `--until` and stops at spends dated after it. Block
+timestamps can go backward, so descendants of those omitted transactions
+can have dates inside the window. If either cutoff is used to prune a
+transaction, the report and CLI warn that coverage is partial.
+Gold marks transactions with more inputs than outputs in the inclusive
+window. Payments can look like consolidations too. A branch proves neither
+ownership nor which output is change, particularly after a CoinJoin.
+
+Click a candidate or graph node to see the outpoint, sats, input → output
+counts and links in both directions. Without Graphviz or for dense graphs
+use the links. Blue marks starting addresses. Limits default to 15 hops
+and 300 outputs globally; raise `--max-depth` or `--max-nodes` if needed.
+Histories over 2,000 transactions per address are unsupported. An error
+getting the starting address’s history stops the command; an error or
+limit on a downstream branch marks that branch incomplete, not unspent.
+
 ## Privacy
 
 labeltrail talks only to the server you give it, and that server sees every

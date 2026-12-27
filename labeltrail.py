@@ -25,6 +25,7 @@ of the report; English by default.
 Stdlib only.
 """
 import argparse
+import datetime as dt
 import hashlib
 import html
 import json
@@ -35,6 +36,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import urllib.request
+from collections import deque
+from functools import lru_cache
+from http.client import HTTPException
+from urllib.parse import urlsplit
 
 KEYS = ("tx", "addr", "output", "input", "pubkey", "xpub")
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -172,6 +178,20 @@ MSG = {
         "h_find": "search labels by text",
         "h_text": "text to search for (case-insensitive)",
         "h_trace": "trace the origin of UTXOs",
+        "forward": "Follow confirmed spends from an address",
+        "no_receipts": "No confirmed receipts through the end date",
+        "window": "Inclusive UTC block dates",
+        "possible": "Possible consolidations",
+        "warn": "Branches do not prove ownership or change.",
+        "cut": "Incomplete: limit or unavailable history",
+        "time_cut": ("Partial coverage: block timestamps can go backward. Pruning receipts or "
+                     "spends after --until may hide descendants dated within the window."),
+        "live": "No confirmed spend",
+        "later": "Spent after window",
+        "invalid": "Check dates, address and limits",
+        "history_limit": "Address history too large",
+        "bad_history": "Malformed address history",
+        "api": "Mempool API base URL instead of Electrum",
         "h_dot": "also write the graph as Graphviz (.dot)",
         "h_refs": "txid:vout, txid or address",
         "h_report": "every live UTXO in one HTML file",
@@ -248,6 +268,21 @@ MSG = {
         "h_find": "busca labels por texto",
         "h_text": "texto a buscar (sin distinguir mayúsculas)",
         "h_trace": "rastrea el origen de UTXOs",
+        "forward": "Seguir gastos confirmados desde una dirección",
+        "no_receipts": "Sin ingresos confirmados hasta la fecha final",
+        "window": "Fechas de bloque UTC inclusivas",
+        "possible": "Posibles consolidaciones",
+        "warn": "Las ramas no prueban titularidad ni cambio.",
+        "cut": "Incompleto: límite o historial no disponible",
+        "time_cut": ("Cobertura parcial: las marcas de tiempo de los bloques pueden retroceder. "
+                     "Omitir ingresos o gastos posteriores a --until puede ocultar transacciones "
+                     "descendientes con fecha dentro del intervalo."),
+        "live": "Sin gasto confirmado",
+        "later": "Gastado después del intervalo",
+        "invalid": "Revisá fechas, dirección y límites",
+        "history_limit": "Historial de dirección demasiado grande",
+        "bad_history": "Historial de dirección malformado",
+        "api": "URL base de la API de Mempool en vez de Electrum",
         "h_dot": "además escribe el grafo en Graphviz (.dot)",
         "h_refs": "txid:vout, txid o dirección",
         "h_report": "todos los UTXOs vivos en un HTML",
@@ -323,6 +358,21 @@ MSG = {
         "h_find": "cerca etiquetes per text",
         "h_text": "text a cercar (sense distingir majúscules)",
         "h_trace": "rastreja l'origen d'UTXOs",
+        "forward": "Seguir despeses confirmades des d’una adreça",
+        "no_receipts": "Sense ingressos confirmats fins a la data final",
+        "window": "Dates de bloc UTC inclusives",
+        "possible": "Possibles consolidacions",
+        "warn": "Les branques no proven titularitat ni canvi.",
+        "cut": "Incomplet: límit o historial no disponible",
+        "time_cut": ("Cobertura parcial: les marques de temps dels blocs poden retrocedir. "
+                     "Ometre ingressos o despeses posteriors a --until pot amagar transaccions "
+                     "descendents amb data dins de l’interval."),
+        "live": "Sense despesa confirmada",
+        "later": "Gastat després de l’interval",
+        "invalid": "Revisa dates, adreça i límits",
+        "history_limit": "Historial d’adreça massa gran",
+        "bad_history": "Historial d’adreça mal format",
+        "api": "URL base de l’API de Mempool en lloc d’Electrum",
         "h_dot": "a més escriu el graf en Graphviz (.dot)",
         "h_refs": "txid:vout, txid o adreça",
         "h_report": "tots els UTXOs vius en un HTML",
@@ -536,36 +586,64 @@ class Electrum:
 # ------------------------------------------------------------ tx decode
 
 
-def varint(b, i):
-    n = b[i]
-    if n < 0xfd:
-        return n, i + 1
-    w = {0xfd: 2, 0xfe: 4, 0xff: 8}[n]
-    return int.from_bytes(b[i + 1:i + 1 + w], "little"), i + 1 + w
-
-
 def decode_tx(hexstr):
     b = bytes.fromhex(hexstr)
-    i = 4
-    if b[i] == 0 and b[i + 1] != 0:
-        i += 2
-    n, i = varint(b, i)
+    i = 0
+
+    def take(size):
+        nonlocal i
+        end = i + size
+        if end > len(b):
+            raise ValueError("Truncated transaction")
+        data = b[i:end]
+        i = end
+        return data
+
+    def compact_size():
+        marker = take(1)[0]
+        if marker < 0xfd:
+            return marker
+        width, minimum = {0xfd: (2, 0xfd), 0xfe: (4, 0x10000), 0xff: (8, 0x100000000)}[marker]
+        size = int.from_bytes(take(width), "little")
+        if size < minimum:
+            raise ValueError("Noncanonical CompactSize in transaction")
+        return size
+
+    take(4)  # version
+    n = compact_size()
+    segwit = n == 0
+    if segwit:
+        if take(1) != b"\x01":
+            raise ValueError("Invalid transaction witness flag")
+        n = compact_size()
+        if not n:
+            raise ValueError("Transaction has no inputs")
     ins = []
     for _ in range(n):
-        txid = b[i:i + 32][::-1].hex()
-        vout = int.from_bytes(b[i + 32:i + 36], "little")
-        i += 36
-        sl, i = varint(b, i)
-        i += sl + 4
+        txid = take(32)[::-1].hex()
+        vout = int.from_bytes(take(4), "little")
+        take(compact_size())  # scriptSig
+        take(4)  # sequence
         ins.append((txid, vout))
-    n, i = varint(b, i)
+    n = compact_size()
+    if not n:
+        raise ValueError("Transaction has no outputs")
     outs = []
     for _ in range(n):
-        val = int.from_bytes(b[i:i + 8], "little")
-        i += 8
-        sl, i = varint(b, i)
-        outs.append((val, b[i:i + sl]))
-        i += sl
+        val = int.from_bytes(take(8), "little")
+        outs.append((val, take(compact_size())))
+    if segwit:
+        has_witness = False
+        for _ in ins:
+            items = compact_size()
+            has_witness |= items > 0
+            for _ in range(items):
+                take(compact_size())
+        if not has_witness:
+            raise ValueError("Superfluous transaction witness")
+    take(4)  # locktime
+    if i != len(b):
+        raise ValueError("Trailing bytes in transaction")
     coinbase = len(ins) == 1 and ins[0][0] == "0" * 64
     return ins, outs, coinbase
 
@@ -1030,6 +1108,226 @@ def pick_lang(argv):
     return lang
 
 
+FORWARD_ERRORS = (OSError, RuntimeError, HTTPException, ValueError, TypeError,
+                  KeyError, IndexError, OverflowError, AttributeError)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def fetch_json(url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(url, timeout=20) as response:
+        return json.load(response)
+
+
+def api_history(base, addr):
+    path = f"{base.rstrip('/')}/address/{addr}/txs"
+    url, rows, seen = path, [], set()
+    while True:
+        page = fetch_json(url)
+        if not isinstance(page, list):
+            raise TypeError(t("bad_history"))
+        if any(type(tx["status"]["confirmed"]) is not bool for tx in page):
+            raise ValueError(t("bad_history"))
+        confirmed = [tx for tx in page if tx["status"]["confirmed"]]
+        for tx in confirmed:
+            ident = tx["txid"]
+            if len(rows) >= 2000:
+                raise ValueError(t("history_limit"))
+            if not HEX64.fullmatch(ident) or ident in seen:
+                raise ValueError(t("bad_history"))
+            seen.add(ident)
+            if not isinstance(tx["vin"], list) or not isinstance(tx["vout"], list) or not tx["vout"]:
+                raise ValueError(t("bad_history"))
+            ins = [(v["txid"], v["vout"]) for v in tx["vin"]]
+            if any(not HEX64.fullmatch(prev) or type(n) is not int or not 0 <= n <= 0xffffffff
+                   for prev, n in ins):
+                raise ValueError(t("bad_history"))
+            if any(type(v["value"]) is not int or v["value"] < 0 for v in tx["vout"]):
+                raise ValueError(t("bad_history"))
+            outs = [(v["value"], script_addr(bytes.fromhex(v["scriptpubkey"])))
+                    for v in tx["vout"]]
+            if type(tx["status"]["block_time"]) is not int:
+                raise ValueError(t("bad_history"))
+            rows.append((ident, block_day(tx["status"]["block_time"]), ins, outs))
+        if len(confirmed) < 25:
+            return rows
+        url = path + "/chain/" + confirmed[-1]["txid"]
+
+
+def block_day(seconds):
+    return dt.datetime.fromtimestamp(seconds, dt.UTC).date()
+
+
+def electrum_history(tr, addr):
+    rows = tr.el.call("blockchain.scripthash.get_history", [scripthash(addr_script(addr))])
+    if not isinstance(rows, list):
+        raise TypeError(t("bad_history"))
+    if len(rows) > 2000:
+        raise ValueError(t("history_limit"))
+    if any(type(r["height"]) is not int for r in rows):
+        raise ValueError(t("bad_history"))
+    confirmed = [(r["tx_hash"], r["height"]) for r in rows if r["height"] > 0]
+    if any(not HEX64.fullmatch(tx) for tx, _ in confirmed):
+        raise ValueError(t("bad_history"))
+    tr.prefetch([tx for tx, _ in confirmed])
+    dates = {}
+    result = []
+    for tx, height in confirmed:
+        if height not in dates:
+            raw = bytes.fromhex(tr.el.call("blockchain.block.header", [height]))
+            if len(raw) != 80:
+                raise ValueError(t("bad_history"))
+            dates[height] = block_day(int.from_bytes(raw[68:72], "little"))
+        ins, outs, _ = tr.tx(tx)
+        result.append((tx, dates[height], ins, [(v, script_addr(sc)) for v, sc in outs]))
+    tr.cache.clear()
+    return result
+
+
+def forward(a):
+    addr = script_addr(addr_script(a.address))
+    if (not addr or a.address not in (addr, addr.upper() if addr.startswith("bc1") else addr)
+            or a.since > a.until or a.max_depth < 0 or a.max_nodes < 1):
+        raise ValueError(t("invalid"))
+    records = merge(a.labels, quiet=True)[0] if a.labels else []
+    ix = index(records)
+    if a.mempool is not None:
+        url = urlsplit(a.mempool)
+        if url.scheme not in ("http", "https") or not url.hostname or url.query or url.fragment:
+            raise ValueError(t("invalid"))
+    else:
+        el = Electrum(a.server, a.ssl, a.insecure, a.fingerprint)
+        tr = Tracer(el, [], a.max_depth, a.max_nodes, True)
+
+    @lru_cache(maxsize=128)
+    def history(address):
+        try:
+            if a.mempool:
+                return api_history(a.mempool, address)
+            return electrum_history(tr, address)
+        except FORWARD_ERRORS as e:
+            if a.mempool is None:
+                tr.cache.clear()
+            if address == addr:
+                raise
+            print(str(e) or t("cut"), file=sys.stderr)
+            return []
+
+    nodes, edges, hits = {}, {}, {}
+    queue = deque()
+    partial = False
+    time_pruned = False
+
+    def add(row, depth, root=False):
+        nonlocal partial
+        tx, day, ins, outs = row
+        added = []
+        for i, (value, address) in enumerate(outs):
+            if root and address != addr:
+                continue
+            ref = f"{tx}:{i}"
+            if ref not in nodes:
+                if len(nodes) >= a.max_nodes:
+                    partial = True
+                    break
+                nodes[ref] = (day, value, address, len(ins), len(outs))
+                queue.append((ref, depth))
+            added.append(ref)
+        return added
+
+    for row in sorted(history(addr), key=lambda r: r[1], reverse=True):
+        if row[1] <= a.until:
+            add(row, 0, True)
+        elif any(address == addr for _, address in row[3]):
+            time_pruned = True
+    if not nodes:
+        raise ValueError(t("no_receipts") + (f". {t('time_cut')}" if time_pruned else ""))
+    status = {}
+    while queue:
+        ref, depth = queue.popleft()
+        address = nodes[ref][2]
+        if not address or depth >= a.max_depth:
+            partial = True
+            status[ref] = t("cut") if address else "N/A"
+            continue
+        tx, n = ref.split(":")
+        rows = history(address)
+        if not any(row[0] == tx for row in rows):
+            partial = True
+            status[ref] = t("cut")
+            continue
+        for row in rows:
+            child, day, ins, outs = row
+            if (tx, int(n)) not in ins:
+                continue
+            if day > a.until:
+                time_pruned = True
+                status[ref] = f"{t('later')}: {day} · {child}"
+                break
+            edges[ref] = add(row, depth + 1)
+            if not edges[ref]:
+                status[ref] = t("cut")
+            if day >= a.since and len(ins) > len(outs):
+                hits[child] = (day, len(ins), len(outs), ref)
+            break
+        else:
+            status[ref] = t("live")
+
+    warnings = [t(key) for key, active in (("cut", partial), ("time_cut", time_pruned)) if active]
+    page = forward_page(a, addr, nodes, edges, hits, status, warnings, ix)
+    with open(a.out, "x", encoding="utf-8",
+              opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        f.write(page)
+    print(t("report_written", path=os.path.abspath(a.out)))
+    print(t("possible"), len(hits))
+    for warning in warnings:
+        print(warning, file=sys.stderr)
+
+
+def forward_page(a, addr, nodes, edges, hits, status, warnings, ix):
+    parts = ['<!doctype html><meta charset="utf-8">',
+             f'<title>{t("forward")}</title><style>{CSS}',
+             'article{padding:1em;border-bottom:1px solid #ccc;overflow-wrap:anywhere}',
+             'article:target,.candidate{background:#ffdf91}nav{overflow:auto}</style>',
+             f'<h1 id="top">{t("forward")}</h1>{esc(addr)}',
+             f'<p>{t("window")}: {a.since} → {a.until}. {t("warn")}</p>',
+             f'<h2>{t("possible")}: {len(hits)}</h2>']
+    parts.extend(f'<p><strong>{esc(warning)}</strong></p>' for warning in warnings)
+    for tx, (day, ni, no, parent) in sorted(hits.items(), key=lambda item: item[1]):
+        target = edges[parent][0] if edges[parent] else parent
+        parts.append(f'<p class="candidate"><a href="#{target}">{day} · {ni} → {no} · {tx}</a></p>')
+    dot = ['digraph G { rankdir=LR; node [shape=box style=filled];']
+    parents = {}
+    for src, targets in edges.items():
+        for dst in targets:
+            parents.setdefault(dst, []).append(src)
+            dot.append(f'"{src}" -> "{dst}";')
+    cards = []
+    for ref, (day, value, address, ni, no) in nodes.items():
+        tx, idx = ref.split(":")
+        color = "gold" if tx in hits else "lightblue" if address == addr else "white"
+        short = f"{tx[:10]}:{idx}"
+        dot.append(f'"{ref}" [URL="#{ref}" fillcolor={color} '
+                   f'label="{short}\\n{day} · {ni} → {no}\\n{value} sat"];')
+        cards.append(f'<article id="{ref}"><a href="#top">↑</a> {day} · {ni} → {no} · '
+                     f'{value} sat<br><code>{ref}</code><br>{esc(address or "N/A")}')
+        for kind, key in (("tx", tx), ("output", ref), ("addr", address)):
+            if key in ix[kind]:
+                cards.append(' · ' + esc(ix[kind][key]["label"]))
+        for arrow, links in (("←", parents), ("→", edges)):
+            for other in links.get(ref, []):
+                cards.append(f'<br>{arrow} <a href="#{other}">{other}</a>')
+        cards.append(f'<br>{esc(status.get(ref, ""))}</article>')
+    svg = svg_of("\n".join(dot + ["}"])) if nodes and sum(map(len, edges.values())) < 1500 else None
+    if svg:
+        parts.append(f'<nav>{svg}</nav>')
+    return "\n".join(parts + cards)
+
+
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
@@ -1050,8 +1348,11 @@ def main(argv=None):
         p.add_argument("-l", "--labels", action="append",
                        metavar=t("mv_path"), help=t("h_labels"))
 
-    def server_args(p):
-        p.add_argument("-s", "--server",
+    def server_args(p, forward=False):
+        backend = p.add_mutually_exclusive_group() if forward else p
+        if forward:
+            backend.add_argument("--mempool", help=t("api"))
+        backend.add_argument("-s", "--server",
                        default=os.environ.get("LABELTRAIL_SERVER",
                                               "127.0.0.1:50001"),
                        help=t("h_server"))
@@ -1065,7 +1366,8 @@ def main(argv=None):
                        help=t("h_max_depth"))
         p.add_argument("--max-nodes", type=int, default=300,
                        help=t("h_max_nodes"))
-        p.add_argument("--all", action="store_true", help=t("h_all"))
+        if not forward:
+            p.add_argument("--all", action="store_true", help=t("h_all"))
 
     m = sub.add_parser("merge", help=t("h_merge"), parents=[common])
     labels_arg(m)
@@ -1092,7 +1394,23 @@ def main(argv=None):
     labels_arg(c)
     server_args(c)
 
+    fw = sub.add_parser("forward", help=t("forward"), parents=[common])
+    labels_arg(fw)
+    server_args(fw, forward=True)
+    fw.add_argument("address")
+    fw.add_argument("--since", type=dt.date.fromisoformat, default=dt.date.min,
+                    help=t("window"))
+    fw.add_argument("--until", type=dt.date.fromisoformat, default=dt.date.max,
+                    help=t("window"))
+    fw.add_argument("-o", "--out", default="forward.html", help=t("h_out"))
+
     a = ap.parse_args(argv)
+    if a.cmd == "forward":
+        try:
+            forward(a)
+        except FORWARD_ERRORS as e:
+            ap.error(str(e) or t("bad_history"))
+        return
     paths = a.labels or ["."]
 
     if a.cmd == "merge":

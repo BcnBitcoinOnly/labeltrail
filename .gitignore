@@ -4,3 +4,4 @@
 *.jsonl
 !tests/fixtures/*.jsonl
 __pycache__/
+*.html
