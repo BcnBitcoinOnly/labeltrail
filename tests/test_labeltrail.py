@@ -258,6 +258,35 @@ class TestTrace(unittest.TestCase):
         self.assertEqual([v for v, _ in outs], [10 * 10**8, 40 * 10**8])
         self.assertFalse(coinbase)
 
+    def test_decode_rejects_truncated_legacy_and_witness_transactions(self):
+        for txid in (HAL, TX_T):
+            raw = FakeElectrum().call("blockchain.transaction.get", [txid])
+            with self.subTest(txid=txid):
+                # Check every byte boundary, including scripts, witness and locktime.
+                accepted = []
+                for end in range(0, len(raw), 2):
+                    try:
+                        b.decode_tx(raw[:end])
+                    except ValueError:
+                        continue
+                    accepted.append(end // 2)
+                self.assertEqual(accepted, [])
+                self.assertTrue(b.decode_tx(raw)[1])
+
+    def test_decode_rejects_malformed_serialization(self):
+        legacy = FakeElectrum().call("blockchain.transaction.get", [HAL])
+        witness = FakeElectrum().call("blockchain.transaction.get", [TX_T])
+        for name, raw in (
+                ("truncated CompactSize", legacy[:8] + "fd01"),
+                ("noncanonical CompactSize", legacy[:8] + "fd0100" + legacy[10:]),
+                ("unknown witness flag", witness[:10] + "03" + witness[12:]),
+                ("superfluous witness", legacy[:8] + "0001" + legacy[8:-8] + "00" + legacy[-8:]),
+                ("empty input vector", "01000000000000000000"),
+                ("empty output vector", "0100000001" + "11" * 36 + "00ffffffff0000000000"),
+                ("trailing bytes", legacy + "00")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                b.decode_tx(raw)
+
 
 class TestI18n(unittest.TestCase):
     def tearDown(self):
